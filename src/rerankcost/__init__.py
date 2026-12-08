@@ -1,22 +1,37 @@
-"""Pairwise reranker over categorical document features (initial build).
+"""Compact additive reranker over categorical document features.
 
-The weight table is a fixed size associative table: the first thirty two cells
-seen during training get a slot, and the table is stored as signed 16 bit
-integers behind one shared scale.  Documents that only touch a handful of cells
-are covered completely by the table.
+The relevance of a document is modeled as the sum of one learned weight per
+feature value.  Each feature owns a fixed ``width``-sized block of cells, so
+the whole model is a dense vector of ``DIM = sum(WIDTHS)`` weights.
+
+Design notes
+------------
+* Fitting is ridge regression on the one-hot cell indicators.  With 14
+  features the model has 68 cells; a dense table covers every value instead
+  of truncating to a fixed slot budget, which is what made the initial
+  sparse build miss half the weight table.
+* The serialized artifact is a dense signed-16 table in canonical cell
+  order.  Because cell position implies the cell id, no per-entry index
+  bytes are needed: 5 header bytes + 68 * 2 = 141 bytes, inside both the
+  300 byte hard ceiling and the 200 byte stretch goal.
+* All cells share one quantization scale (_UNIT).  The worst per-doc
+  quantization error is 14 * _UNIT / 2 = 0.0014, well below the 0.01
+  minimum gap between two distinct true relevance values.
 """
 
 import struct
 
 WIDTHS = (4, 8, 5, 10, 2, 8, 2, 2, 4, 5, 6, 3, 5, 4)
 DIM = sum(WIDTHS)
-_MAGIC = b"RC1"
-_CAPACITY = 32
-_RIDGE = 0.01
-_UNIT = 0.001
+_MAGIC = b"RC2"
+_RIDGE = 1e-6
+_UNIT = 0.0002
+_INT16_MIN = -32768
+_INT16_MAX = 32767
 
 
 def _cells(features):
+    """Map a feature tuple to its dense cell indices."""
     cells = []
     base = 0
     for value, width in zip(features, WIDTHS):
@@ -31,6 +46,7 @@ def _cells(features):
 
 
 def _solve(matrix, target):
+    """Gauss-Jordan elimination with partial pivoting."""
     n = len(target)
     rows = [list(matrix[i]) + [target[i]] for i in range(n)]
     for col in range(n):
@@ -62,10 +78,9 @@ def _solve(matrix, target):
 
 
 def fit(samples):
+    """Fit the dense weight table with ridge-regularized normal equations."""
     gram = [[0.0] * DIM for _ in range(DIM)]
     moment = [0.0] * DIM
-    order = []
-    marked = set()
     for item in samples:
         cells = _cells(item["features"])
         value = float(item["relevance"])
@@ -74,21 +89,23 @@ def fit(samples):
             line = gram[i]
             for j in cells:
                 line[j] += 1.0
-            if i not in marked:
-                marked.add(i)
-                order.append(i)
     for i in range(DIM):
         gram[i][i] += _RIDGE
     weights = _solve(gram, moment)
-    keep = order[:_CAPACITY]
-    entries = [(cell, int(round(weights[cell] / _UNIT))) for cell in keep]
-    return {"entries": entries}
+    table = [0] * DIM
+    for i, weight in enumerate(weights):
+        quantized = int(round(weight / _UNIT))
+        if quantized < _INT16_MIN:
+            quantized = _INT16_MIN
+        elif quantized > _INT16_MAX:
+            quantized = _INT16_MAX
+        table[i] = quantized
+    return {"table": table}
 
 
 def score(model, queries):
-    weights = [0.0] * DIM
-    for cell, unit in model["entries"]:
-        weights[cell] = unit * _UNIT
+    """Return the index of the top-ranked document for each query group."""
+    units = model["table"]
     out = []
     for group in queries:
         best_index = 0
@@ -96,7 +113,7 @@ def score(model, queries):
         for index, features in enumerate(group):
             value = 0.0
             for cell in _cells(features):
-                value += weights[cell]
+                value += units[cell] * _UNIT
             if best_value is None or value > best_value:
                 best_value = value
                 best_index = index
@@ -105,18 +122,22 @@ def score(model, queries):
 
 
 def serialize(model):
-    entries = model["entries"]
-    body = b"".join(struct.pack(">Bh", cell, unit) for cell, unit in entries)
-    return _MAGIC + struct.pack(">H", len(entries)) + body
+    """Dense int16 table in canonical cell order: magic + count + values."""
+    table = model["table"]
+    if len(table) != DIM:
+        raise ValueError("weight table must contain exactly DIM cells")
+    body = struct.pack(">" + "h" * DIM, *table)
+    return _MAGIC + struct.pack(">H", DIM) + body
 
 
 def deserialize(data):
     if not data.startswith(_MAGIC):
         raise ValueError("unsupported reranker artifact")
     count = struct.unpack(">H", data[len(_MAGIC):len(_MAGIC) + 2])[0]
+    if count != DIM:
+        raise ValueError("unexpected weight table size")
     start = len(_MAGIC) + 2
-    entries = []
-    for index in range(count):
-        cell, unit = struct.unpack(">Bh", data[start + index * 3:start + (index + 1) * 3])
-        entries.append((cell, unit))
-    return {"entries": entries}
+    if len(data) != start + DIM * 2:
+        raise ValueError("corrupt reranker artifact")
+    table = list(struct.unpack(">" + "h" * DIM, data[start:start + DIM * 2]))
+    return {"table": table}
