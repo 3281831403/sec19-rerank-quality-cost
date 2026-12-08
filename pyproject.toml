@@ -1,0 +1,8 @@
+[project]
+name = "sec19-rerank-quality-cost"
+version = "0.1.0"
+description = "Pairwise reranking model trading top-1 accuracy against serialized weight bytes"
+requires-python = ">=3.9"
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
